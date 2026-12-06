@@ -6,6 +6,7 @@ import {
   Callout,
   Collapsible,
   EmptyState,
+  env,
   Heading,
   IconButton,
   Input,
@@ -25,9 +26,12 @@ import {
   update,
   type PanelContext
 } from 'orca'
-import type { BoardDetail, Done, Run, Snapshot, Waiting } from './protocol'
+import { pickLang, strings, type Lang } from './i18n'
+import { MCP_PORT, type BoardDetail, type Done, type Run, type Snapshot, type Waiting } from './protocol'
 
 const snapshot = atom<Snapshot | null>(null)
+/** Until the worker answers, the language Orca shows. */
+const lang = atom<Lang>('en')
 const tab = atom('tab', 'waiting', { persist: 'plugin' })
 /** What is being done right now ("respond:<key>", "start", "card"…), so its control cannot be pressed twice. */
 const busy = atom<string | null>(null)
@@ -47,28 +51,9 @@ const picked = atom<string | null>(null)
 const target = atom('')
 
 const RUN_TONE = { completed: 'success', failed: 'danger', running: 'accent', awaitingInput: 'warning', awaitingSignal: 'warning' } as const
-const RUN_WORD: Record<string, string> = {
-  completed: 'готово',
-  failed: 'ошибка',
-  running: 'идёт',
-  cancelled: 'остановлен',
-  awaitingInput: 'ждёт ответа',
-  awaitingSignal: 'ждёт вашего решения',
-  pending: 'в очереди',
-  paused: 'на паузе',
-  held: 'остановлен до решения'
-}
-const KIND_WORD: Record<string, string> = {
-  approval: 'решение',
-  hold: 'остановлен',
-  signal: 'сигнал',
-  changeset: 'изменение',
-  secret_request: 'нужен ключ',
-  agent_blocked: 'агент стоит',
-  budget: 'бюджет'
-}
 
 const message = (error: unknown): string => String((error as Error)?.message ?? error)
+const t = () => strings(read(snapshot)?.lang ?? read(lang))
 
 async function load(fresh: boolean): Promise<void> {
   try {
@@ -87,7 +72,7 @@ async function run(what: string, change: () => Promise<Done>, done: string): Pro
   try {
     const answer = await change()
     if (!answer.ok) {
-      set(failure, answer.error ?? 'Piu не принял запрос')
+      set(failure, answer.error ?? t().piuRefused)
       return false
     }
     set(notice, done)
@@ -103,8 +88,14 @@ async function run(what: string, change: () => Promise<Done>, done: string): Pro
 const respond = (item: Waiting, decision: 'approved' | 'rejected') =>
   run(
     `respond:${item.key}`,
-    () => plugin.request('piu.respond', { executionId: item.executionId ?? '', decision }),
-    decision === 'approved' ? 'Одобрено, процесс идёт дальше.' : 'Отклонено.'
+    () =>
+      plugin.request('piu.respond', {
+        executionId: item.executionId ?? '',
+        decision,
+        ...(item.signal ? { signal: item.signal } : {}),
+        ...(item.seq !== null ? { seq: item.seq } : {})
+      }),
+    decision === 'approved' ? t().approved : t().rejected
   )
 
 async function start(): Promise<void> {
@@ -115,24 +106,19 @@ async function start(): Promise<void> {
   const values = read(inputs)
   const missing = (spec?.inputs ?? []).filter((input) => input.required && !(values[input.name] ?? '').trim())
   if (missing.length) {
-    set(failure, `Заполните: ${missing.map((input) => input.name).join(', ')}`)
+    set(failure, t().fillIn(missing.map((input) => input.name).join(', ')))
     return
   }
   // One key per press: a retry of the same request must not start a second run.
   const key = `orca-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
-  const ok = await run('start', () => plugin.request('piu.start', { workflow, inputs: values, key }), `Процесс «${spec?.title ?? workflow}» запущен.`)
+  const ok = await run('start', () => plugin.request('piu.start', { workflow, inputs: values, key }), t().started(spec?.title ?? workflow))
   if (ok) set(inputs, {})
 }
 
-const cancel = (item: Run) =>
-  run(`cancel:${item.id}`, () => plugin.request('piu.cancel', { id: item.id }), 'Процесс остановлен.')
+const cancel = (item: Run) => run(`cancel:${item.id}`, () => plugin.request('piu.cancel', { id: item.id }), t().stopped)
 
 const retry = (item: Run) =>
-  run(
-    `retry:${item.id}`,
-    () => plugin.request('piu.retry', { id: item.id, step: item.step ?? '' }),
-    `Процесс запущен снова с шага «${item.stepTitle ?? item.step}».`
-  )
+  run(`retry:${item.id}`, () => plugin.request('piu.retry', { id: item.id, step: item.step ?? '' }), t().retried(item.stepTitle ?? item.step ?? ''))
 
 async function openBoard(name: string): Promise<void> {
   set(boardName, name)
@@ -155,7 +141,7 @@ async function addCard(): Promise<void> {
   const name = read(boardName)
   const first = read(board)?.columns[0]?.name ?? ''
   if (!title || !name) return
-  const ok = await run('card', () => plugin.request('piu.card.create', { board: name, column: first, title }), 'Карточка добавлена.')
+  const ok = await run('card', () => plugin.request('piu.card.create', { board: name, column: first, title }), t().cardAdded)
   if (ok) {
     set(newCard, '')
     await openBoard(name)
@@ -167,7 +153,7 @@ async function moveCard(): Promise<void> {
   const column = read(target)
   const name = read(boardName)
   if (!card || !column || !name) return
-  const ok = await run('move', () => plugin.request('piu.card.move', { board: name, card, column }), `Карточка перенесена в «${column}».`)
+  const ok = await run('move', () => plugin.request('piu.card.move', { board: name, card, column }), t().moved(column))
   if (ok) {
     set(picked, null)
     await openBoard(name)
@@ -175,6 +161,7 @@ async function moveCard(): Promise<void> {
 }
 
 export function setup(ctx: PanelContext): void {
+  set(lang, pickLang('auto', null, env.locale))
   ctx.subscriptions.push(
     plugin.on('piu.changed', (next) => {
       set(snapshot, next)
@@ -183,6 +170,10 @@ export function setup(ctx: PanelContext): void {
       if (name && !read(busy)) void openBoard(name)
     })
   )
+  void plugin
+    .request('piu.hello', { locale: env.locale })
+    .then((answer) => set(lang, answer.lang))
+    .catch(() => {})
   void load(false).then(() => {
     const name = read(boardName)
     if (name) void openBoard(name)
@@ -190,16 +181,17 @@ export function setup(ctx: PanelContext): void {
 }
 
 function WaitingTab({ state }: { state: Snapshot }) {
+  const s = strings(state.lang)
   const doing = read(busy)
   if (state.waiting.length === 0) {
-    return <EmptyState icon="check" title="Ничего не ждёт вашего ответа" description="Когда процесс дойдёт до шага с решением, он появится здесь и в строке состояния." />
+    return <EmptyState icon="check" title={s.nothingWaits} description={s.nothingWaitsHint} />
   }
   return (
     <Stack gap="md">
       {state.waiting.map((item) => (
         <Stack gap="xs">
           <Row gap="xs" align="center">
-            <Badge tone="warning">{KIND_WORD[item.kind] ?? item.kind}</Badge>
+            <Badge tone="warning">{s.kind[item.kind] ?? item.kind}</Badge>
             <Text weight="medium">{item.title}</Text>
           </Row>
           <Text muted size="xs">
@@ -207,17 +199,17 @@ function WaitingTab({ state }: { state: Snapshot }) {
             {item.since !== null && ' · '}
             {item.since !== null && <RelativeTime at={item.since} />}
           </Text>
-          {item.executionId ? (
+          {item.answer && item.executionId ? (
             <Row gap="xs">
               <Button size="sm" icon="check" disabled={doing !== null} onPress={() => respond(item, 'approved')}>
-                {item.approveLabel ?? 'Одобрить'}
+                {item.answer === 'hold' ? s.runAgain : (item.approveLabel ?? s.approve)}
               </Button>
               <Button size="sm" variant="outline" tone="danger" disabled={doing !== null} onPress={() => respond(item, 'rejected')}>
-                {item.rejectLabel ?? 'Отклонить'}
+                {item.answer === 'hold' ? s.leaveIt : (item.rejectLabel ?? s.reject)}
               </Button>
             </Row>
           ) : (
-            <Text muted size="xs">Отвечается в Piu Desktop.</Text>
+            <Text muted size="xs">{s.answeredInPiu}</Text>
           )}
         </Stack>
       ))}
@@ -225,31 +217,38 @@ function WaitingTab({ state }: { state: Snapshot }) {
   )
 }
 
-function RunRow({ item }: { item: Run }) {
+function RunRow({ item, lang: language }: { item: Run; lang: Lang }) {
+  const s = strings(language)
   const doing = read(busy)
   return (
     <Stack gap="xs">
       <Row gap="xs" align="center">
-        <Badge tone={RUN_TONE[item.status as keyof typeof RUN_TONE] ?? 'neutral'}>{RUN_WORD[item.status] ?? item.status}</Badge>
-        <Text weight="medium" truncate>{item.title}</Text>
+        <Badge tone={RUN_TONE[item.status as keyof typeof RUN_TONE] ?? 'neutral'}>{s.run[item.status] ?? item.status}</Badge>
+        <Text weight="medium" truncate>
+          {item.title}
+        </Text>
       </Row>
       <Text muted size="xs">
-        {item.stepTitle ? `шаг «${item.stepTitle}»` : 'шаг не указан'}
+        {item.stepTitle ? s.step(item.stepTitle) : s.noStep}
         {item.startedAt !== null && ' · '}
         {item.startedAt !== null && <RelativeTime at={item.startedAt} />}
       </Text>
-      {item.error && <Text tone="danger" size="xs">{item.error}</Text>}
+      {item.error && (
+        <Text tone="danger" size="xs">
+          {item.error}
+        </Text>
+      )}
       {item.active && (
         <Row>
           <Button size="sm" variant="outline" icon="stop" disabled={doing !== null} onPress={() => cancel(item)}>
-            Остановить
+            {s.stop}
           </Button>
         </Row>
       )}
       {item.status === 'failed' && item.step && (
         <Row>
           <Button size="sm" variant="outline" icon="refresh" disabled={doing !== null} onPress={() => retry(item)}>
-            Повторить с этого шага
+            {s.retryFromStep}
           </Button>
         </Row>
       )}
@@ -258,6 +257,7 @@ function RunRow({ item }: { item: Run }) {
 }
 
 function ProcessesTab({ state }: { state: Snapshot }) {
+  const s = strings(state.lang)
   const doing = read(busy)
   const name = read(chosen)
   const values = read(inputs)
@@ -266,23 +266,31 @@ function ProcessesTab({ state }: { state: Snapshot }) {
   const finished = state.runs.filter((item) => !item.active)
   return (
     <Stack gap="md">
-      <Collapsible title={`Идут сейчас: ${active.length}`} defaultOpen>
+      <Collapsible title={s.runningNow(active.length)} defaultOpen>
         {active.length === 0 ? (
-          <Text muted size="sm">Сейчас ни один процесс не идёт.</Text>
+          <Text muted size="sm">
+            {s.noneRunning}
+          </Text>
         ) : (
-          <Stack gap="md">{active.map((item) => <RunRow item={item} />)}</Stack>
+          <Stack gap="md">
+            {active.map((item) => (
+              <RunRow item={item} lang={state.lang} />
+            ))}
+          </Stack>
         )}
       </Collapsible>
 
-      <Collapsible title="Запустить процесс" defaultOpen>
+      <Collapsible title={s.startProcess} defaultOpen>
         {state.workflows.length === 0 ? (
-          <Text muted size="sm">Процессов пока нет. Попросите агента: «создай в Piu процесс…».</Text>
+          <Text muted size="sm">
+            {s.noProcesses}
+          </Text>
         ) : (
           <Stack gap="sm">
             <Select
-              label="Процесс"
+              label={s.process}
               labelHidden
-              placeholder="Выберите процесс"
+              placeholder={s.chooseProcess}
               value={spec ? name : ''}
               options={state.workflows.map((flow) => ({ value: flow.name, label: flow.title }))}
               onChange={(value) => {
@@ -292,31 +300,38 @@ function ProcessesTab({ state }: { state: Snapshot }) {
             />
             {spec && (
               <Text muted size="xs">
-                {spec.steps.length ? `Шаги: ${spec.steps.join(' → ')}` : 'Шаги не описаны.'}
-                {spec.asks ? ' Остановится и спросит вас.' : ''}
+                {spec.steps.length ? s.steps(spec.steps.join(' → ')) : s.noSteps}
+                {spec.asks ? s.asksYou : ''}
               </Text>
             )}
             {spec?.inputs.map((input) => (
               <Input
-                label={input.required ? `${input.name} (обязательно)` : input.name}
+                label={input.required ? s.required(input.name) : input.name}
+                placeholder={input.description ?? undefined}
                 value={values[input.name] ?? ''}
                 onChange={(value) => update(inputs, (previous) => ({ ...previous, [input.name]: value }))}
               />
             ))}
             <Row>
               <Button icon="play" disabled={!spec || doing !== null} onPress={start}>
-                Запустить
+                {s.start}
               </Button>
             </Row>
           </Stack>
         )}
       </Collapsible>
 
-      <Collapsible title={`Недавние: ${finished.length}`} defaultOpen>
+      <Collapsible title={s.recent(finished.length)} defaultOpen>
         {finished.length === 0 ? (
-          <Text muted size="sm">Завершённых запусков ещё нет.</Text>
+          <Text muted size="sm">
+            {s.noRecent}
+          </Text>
         ) : (
-          <Stack gap="md">{finished.map((item) => <RunRow item={item} />)}</Stack>
+          <Stack gap="md">
+            {finished.map((item) => (
+              <RunRow item={item} lang={state.lang} />
+            ))}
+          </Stack>
         )}
       </Collapsible>
     </Stack>
@@ -324,6 +339,7 @@ function ProcessesTab({ state }: { state: Snapshot }) {
 }
 
 function BoardsTab({ state }: { state: Snapshot }) {
+  const s = strings(state.lang)
   const doing = read(busy)
   const name = read(boardName)
   const detail = read(board)
@@ -331,51 +347,61 @@ function BoardsTab({ state }: { state: Snapshot }) {
   const card = read(picked)
   const to = read(target)
   if (state.boards.length === 0) {
-    return <EmptyState icon="layers" title="Досок нет" description="Попросите агента: «создай доску в Piu»." />
+    return <EmptyState icon="layers" title={s.noBoards} description={s.noBoardsHint} />
   }
   const known = state.boards.some((item) => item.name === name)
   return (
     <Stack gap="md">
       <Select
-        label="Доска"
+        label={s.board}
         labelHidden
-        placeholder="Выберите доску"
+        placeholder={s.chooseBoard}
         value={known ? name : ''}
         options={state.boards.map((item) => ({ value: item.name, label: `${item.name} · ${item.cards}` }))}
         onChange={(value) => void openBoard(value)}
       />
-      {problem && <Callout tone="danger" title="Доска не открылась">{problem}</Callout>}
+      {problem && (
+        <Callout tone="danger" title={s.boardFailed}>
+          {problem}
+        </Callout>
+      )}
       {known && detail && detail.name === name && (
         <Stack gap="sm">
           <Row gap="xs" align="end">
             <Input
-              label="Новая карточка"
+              label={s.newCard}
               labelHidden
-              placeholder={`Новая карточка в «${detail.columns[0]?.name ?? ''}»`}
+              placeholder={s.newCardIn(detail.columns[0]?.name ?? '')}
               value={read(newCard)}
               onChange={(value) => set(newCard, value)}
               onSubmit={addCard}
             />
-            <IconButton icon="add" label="Добавить карточку" disabled={doing !== null || !read(newCard).trim()} onPress={addCard} />
+            <IconButton icon="add" label={s.addCard} disabled={doing !== null || !read(newCard).trim()} onPress={addCard} />
           </Row>
           {card && (
             <Row gap="xs" align="end">
               <Select
-                label="Куда перенести"
+                label={s.moveTo}
                 labelHidden
-                placeholder="Куда перенести"
+                placeholder={s.moveTo}
                 value={to}
                 options={detail.columns.map((column) => ({ value: column.name, label: column.name }))}
                 onChange={(value) => set(target, value)}
               />
-              <Button size="sm" disabled={doing !== null || !to} onPress={moveCard}>Перенести</Button>
-              <Button size="sm" variant="ghost" onPress={() => set(picked, null)}>Отмена</Button>
+              <Button size="sm" disabled={doing !== null || !to} onPress={moveCard}>
+                {s.move}
+              </Button>
+              <Button size="sm" variant="ghost" onPress={() => set(picked, null)}>
+                {s.cancel}
+              </Button>
             </Row>
           )}
           {detail.columns.map((column) => (
             <Collapsible title={`${column.name}: ${column.count}`} defaultOpen={column.count > 0}>
               {column.cards.length === 0 ? (
-                <Text muted size="sm">Пусто.</Text>
+                <Text muted size="sm">
+                  {s.empty}
+                </Text>
               ) : (
                 <List label={column.name}>
                   {column.cards.map((item) => (
@@ -393,7 +419,9 @@ function BoardsTab({ state }: { state: Snapshot }) {
               )}
             </Collapsible>
           ))}
-          <Text muted size="xs">Нажмите на карточку, чтобы перенести её в другую колонку.</Text>
+          <Text muted size="xs">
+            {s.pressToMove}
+          </Text>
         </Stack>
       )}
     </Stack>
@@ -401,36 +429,43 @@ function BoardsTab({ state }: { state: Snapshot }) {
 }
 
 function AutoTab({ state }: { state: Snapshot }) {
+  const s = strings(state.lang)
+  const port = state.mcp.port
   return (
     <Stack gap="md">
-      <Collapsible title={`Запускается само: ${state.triggers.length}`} defaultOpen>
+      <Collapsible title={s.triggers(state.triggers.length)} defaultOpen>
         {state.triggers.length === 0 ? (
           <Text muted size="sm">
-            Пока ничего не запускается само. Попросите агента: «в Piu: когда карточка попадает в колонку X, запускай процесс Y».
+            {s.noTriggers}
           </Text>
         ) : (
-          <List label="Что запускается само">
+          <List label={s.triggersList}>
             {state.triggers.map((item) => (
-              <ListItem
-                icon="zap"
-                title={item.name}
-                description={`${item.watches} → ${item.starts}${item.broken ? ` · не работает: ${item.broken}` : ''}`}
-              />
+              <ListItem icon="zap" title={item.name} description={`${item.watches} → ${item.starts}${item.broken ? s.broken(item.broken) : ''}`} />
             ))}
           </List>
         )}
       </Collapsible>
-      <Collapsible title={`Агенты Piu: ${state.bots.length}`} defaultOpen>
+      <Collapsible title={s.bots(state.bots.length)} defaultOpen>
         {state.bots.length === 0 ? (
-          <Text muted size="sm">Постоянных агентов в Piu нет.</Text>
+          <Text muted size="sm">
+            {s.noBots}
+          </Text>
         ) : (
-          <List label="Агенты Piu">
+          <List label={s.botsList}>
             {state.bots.map((item) => (
               <ListItem icon="bot" title={item.title} description={item.state || undefined} />
             ))}
           </List>
         )}
       </Collapsible>
+      {state.mcp.ready && (
+        <Collapsible title={s.mcpTitle} defaultOpen={port === null}>
+          <Text muted={port !== null} tone={port === null ? 'danger' : undefined} size="sm">
+            {port === null ? s.mcpOff(MCP_PORT) : state.mcp.shared ? s.mcpShared : s.mcpOn(port)}
+          </Text>
+        </Collapsible>
+      )}
     </Stack>
   )
 }
@@ -439,12 +474,19 @@ export default function Panel() {
   const state = read(snapshot)
   const problem = read(failure)
   const said = read(notice)
+  const s = t()
 
   if (!state) {
     return (
       <Stack gap="md">
-        <Heading>Piu</Heading>
-        {problem ? <Callout tone="danger" title="Плагин не ответил">{problem}</Callout> : <Spinner label="Спрашиваю Piu" />}
+        <Heading>{s.heading}</Heading>
+        {problem ? (
+          <Callout tone="danger" title={s.pluginSilent}>
+            {problem}
+          </Callout>
+        ) : (
+          <Spinner label={s.asking} />
+        )}
       </Stack>
     )
   }
@@ -453,32 +495,36 @@ export default function Panel() {
   return (
     <Stack gap="md">
       <Row justify="between" align="center">
-        <Heading>Piu</Heading>
+        <Heading>{s.heading}</Heading>
         <Row gap="xs" align="center">
-          <Badge tone={state.online ? 'success' : 'danger'}>{state.online ? 'на связи' : 'нет связи'}</Badge>
-          <IconButton icon="refresh" label="Обновить" variant="ghost" size="sm" onPress={() => load(true)} />
+          <Badge tone={state.online ? 'success' : 'danger'}>{state.online ? s.online : s.offline}</Badge>
+          <IconButton icon="refresh" label={s.refresh} variant="ghost" size="sm" onPress={() => load(true)} />
         </Row>
       </Row>
 
-      {problem && <Callout tone="danger" title="Не получилось">{problem}</Callout>}
+      {problem && (
+        <Callout tone="danger" title={s.failed}>
+          {problem}
+        </Callout>
+      )}
       {said && !problem && <Callout tone="success">{said}</Callout>}
 
       {!state.online ? (
-        <Callout tone="danger" title="Piu на этом компьютере не отвечает">
-          {state.error ?? 'Запустите Piu Desktop.'}
+        <Callout tone="danger" title={s.piuOfflineTitle}>
+          {state.error ? `${state.error} ${s.piuOfflineHint}` : s.piuOfflineHint}
         </Callout>
       ) : (
-        <Tabs label="Разделы Piu" value={read(tab)} onChange={(value) => set(tab, value)}>
-          <Tab value="waiting" label={`Ждёт вас ${state.waiting.length}`}>
+        <Tabs label={s.sections} value={read(tab)} onChange={(value) => set(tab, value)}>
+          <Tab value="waiting" label={s.tabWaiting(state.waiting.length)}>
             <WaitingTab state={state} />
           </Tab>
-          <Tab value="processes" label={running ? `Процессы ${running}` : 'Процессы'}>
+          <Tab value="processes" label={s.tabProcesses(running)}>
             <ProcessesTab state={state} />
           </Tab>
-          <Tab value="boards" label="Доски">
+          <Tab value="boards" label={s.tabBoards}>
             <BoardsTab state={state} />
           </Tab>
-          <Tab value="auto" label="Само">
+          <Tab value="auto" label={s.tabAuto}>
             <AutoTab state={state} />
           </Tab>
         </Tabs>

@@ -2,8 +2,16 @@
   "manifestVersion": 2,
   "id": "piu",
   "name": "Piu",
-  "version": "0.2.0",
-  "description": "Piu inside Orca: every agent Orca launches gets the Piu engine of this computer, and a panel shows what waits for your decision, the processes that run, your boards and what runs by itself.",
+  "version": "0.3.0",
+  "description": "Piu inside Orca: agents Orca launches get the tools of Piu Desktop on this computer, and a panel shows what waits for your decision, the processes that run, your boards and what runs by itself.",
+  "author": {
+    "name": "Piu",
+    "url": "https://piu.sh"
+  },
+  "repository": "https://github.com/mtsakharov/piu-orca",
+  "homepage": "https://piu.sh/en/orca",
+  "license": "MIT",
+  "icon": "assets/icon.png",
   "engines": {
     "orca": ">=1.4.276"
   },
@@ -43,14 +51,25 @@
     "mcpServers": [
       {
         "name": "piu",
-        "command": "/bin/zsh",
-        "args": [
-          "-lc",
-          "exec \"$(command -v node || echo \"$HOME/.local/share/mise/installs/node/lts/bin/node\")\" \"$HOME/.piu/bin/piu-local-mcp.mjs\""
-        ]
+        "url": "http://127.0.0.1:29317/mcp"
       }
     ],
     "settings": [
+      {
+        "key": "language",
+        "title": "Language",
+        "description": "Auto: the language chosen in Piu Desktop, else Orca's.",
+        "type": "string",
+        "default": "auto",
+        "enum": ["auto", "en", "ru"],
+        "enumLabels": ["Auto", "English", "Русский"]
+      },
+      {
+        "key": "notify",
+        "title": "Notify when something in Piu starts waiting for you",
+        "type": "boolean",
+        "default": true
+      },
       {
         "key": "syncAgents",
         "title": "Keep a Piu board in step with Orca agents",
@@ -61,16 +80,10 @@
       {
         "key": "board",
         "title": "Board for Orca agents",
-        "description": "Created in Piu the first time an agent reports its status.",
+        "description": "Created in Piu the first time an agent reports its status. Lowercase letters, digits and dashes.",
         "type": "string",
         "default": "orca",
         "maxLength": 50
-      },
-      {
-        "key": "notify",
-        "title": "Notify when something in Piu starts waiting for you",
-        "type": "boolean",
-        "default": true
       }
     ]
   },

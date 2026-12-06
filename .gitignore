@@ -1,2 +1,5 @@
 node_modules/
 .orca/
+bun.lock
+bun.lockb
+package-lock.json

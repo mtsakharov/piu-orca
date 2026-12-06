@@ -1,0 +1,18 @@
+{
+  "name": "piu-orca",
+  "private": true,
+  "description": "Development tools only: Orca loads the plugin's .ts and .tsx files as they are, with no build and no dependencies.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "types": "orca plugin types .",
+    "typecheck": "tsc -p .",
+    "validate": "orca plugin validate .",
+    "test": "orca plugin test .",
+    "check": "orca plugin check ."
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.0"
+  }
+}

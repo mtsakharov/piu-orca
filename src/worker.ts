@@ -1,24 +1,27 @@
-// The plugin's worker: the only part that talks to Piu. It answers the panel, keeps the status
-// bar item current, tells the person when something starts to wait for them, and (when the
-// setting is on) mirrors the status of Orca's agents onto a Piu board.
+// The plugin's worker: the only part that talks to Piu. It answers the panel, keeps the status bar
+// item current, tells the person when something starts to wait for them, gives the agents Orca
+// launches a fixed address for Piu's tools (src/proxy.ts) and, when the setting is on, mirrors the
+// status of Orca's agents onto a Piu board.
 // A save restarts it and drops in-memory state, so what must survive lives in orca.storage.
 import type { OrcaWorkerApi } from 'orca/worker'
-import { call, PiuError } from './piu'
-import type { Board, BoardDetail, Bot, Done, Run, Snapshot, Trigger, Waiting, Workflow } from './protocol'
+import { pickLang, strings, type Lang, type Strings } from './i18n'
+import { call, engineBase, PiuError, piuLanguage } from './piu'
+import type { Board, BoardDetail, Bot, Done, McpStatus, Run, Snapshot, Trigger, Waiting, Workflow } from './protocol'
+import { DEFAULT_PORT, startProxy, type Proxy } from './proxy'
 
 const POLL_MS = 20_000
 const FRESH_MS = 5_000
-const WORKFLOWS_MS = 60_000
+/** Workflows, boards, triggers and agents change rarely: read them at most this often. */
+const SLOW_MS = 60_000
 const SEEN = 'seenWaiting'
 const CARDS = 'agentCards'
+const COLUMNS = 'agentBoardColumns'
+const LOCALE = 'orcaLocale'
 const ACTIVE = new Set(['running', 'awaitingSignal', 'awaitingInput', 'pending', 'paused', 'held'])
 
-/** The three columns of the agents' board, in display order. */
-const COLUMN = { working: 'Работает', waiting: 'Ждёт человека', done: 'Готово' } as const
 type AgentState = 'working' | 'blocked' | 'waiting' | 'done'
-const columnOf = (state: AgentState): string =>
-  state === 'working' ? COLUMN.working : state === 'done' ? COLUMN.done : COLUMN.waiting
-
+type Role = 'working' | 'waiting' | 'done'
+const roleOf = (state: AgentState): Role => (state === 'working' ? 'working' : state === 'done' ? 'done' : 'waiting')
 type AgentCard = { task: string; column: string; title: string }
 
 const time = (value: unknown): number | null => {
@@ -31,13 +34,17 @@ const text = (error: unknown): string =>
 /** One turn of a chat with an agent is stored as a workflow of its own; a person never starts those. */
 const internal = (name: string): boolean => /^chat-turn-/.test(name)
 
+let proxy: Proxy | null = null
+let poller: ReturnType<typeof setInterval> | null = null
+
 export default function activate(orca: OrcaWorkerApi): void {
   let last: Snapshot | null = null
   let building: Promise<Snapshot> | null = null
-  let workflows: { at: number; list: Workflow[] } | null = null
-  /** workflow name -> step name -> the step's title, so a person reads titles and not node names. */
-  const stepTitles = new Map<string, Map<string, string>>()
-  const stepTitle = (workflow: string, step: string): string => stepTitles.get(workflow)?.get(step) || step
+  let slow: { at: number; workflows: Workflow[]; boards: Board[]; triggers: Trigger[]; bots: Bot[] } | null = null
+  /** Workflow details by name, kept while the workflow's generation stays the same. */
+  const flowCache = new Map<string, { generation: unknown; flow: Workflow; steps: Map<string, string> }>()
+  const stepTitle = (workflow: string, step: string): string => flowCache.get(workflow)?.steps.get(step) || step
+  let mcp: McpStatus = { ready: false, port: null, shared: false }
 
   async function setting<T>(key: string, fallback: T): Promise<T> {
     try {
@@ -48,47 +55,61 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  async function readWorkflows(fresh: boolean): Promise<Workflow[]> {
-    if (!fresh && workflows && Date.now() - workflows.at < WORKFLOWS_MS) return workflows.list
-    const listed = await call<{ items?: { name: string }[] }>('list', { kind: 'Workflow' })
-    const names = (listed.items ?? []).map((item) => item.name).filter((name) => !internal(name)).slice(0, 40)
-    const list = await Promise.all(
-      names.map(async (name): Promise<Workflow> => {
+  async function language(): Promise<Lang> {
+    const chosen = await setting<string>('language', 'auto')
+    const piu = chosen === 'auto' ? await piuLanguage() : null
+    let locale: string | null = null
+    try {
+      locale = ((await orca.storage.get(LOCALE)) as string | null) ?? null
+    } catch {
+      locale = null
+    }
+    return pickLang(chosen, piu, locale)
+  }
+
+  // --- reading Piu --------------------------------------------------------------------------
+
+  async function readWorkflows(agents: Set<string>): Promise<Workflow[]> {
+    const listed = await call<{ items?: { name: string; generation?: unknown }[] }>('list', { kind: 'Workflow' })
+    const items = (listed.items ?? [])
+      // An agent's own loop is started by messaging the agent, not from a list of processes.
+      .filter((item) => !internal(item.name) && !agents.has(item.name))
+      .slice(0, 60)
+    const flows = await Promise.all(
+      items.map(async ({ name, generation }): Promise<Workflow> => {
+        const cached = flowCache.get(name)
+        if (cached && cached.generation === generation && generation !== undefined) return cached.flow
         try {
-          const got = await call<{ title?: string; nodes?: any[]; inputs?: Record<string, { required?: boolean }> }>(
-            'workflow_get',
-            { name }
-          )
+          const got = await call<{
+            title?: string
+            nodes?: any[]
+            inputs?: Record<string, { required?: boolean; description?: string }>
+          }>('workflow_get', { name })
           const nodes = got.nodes ?? []
-          stepTitles.set(name, new Map(nodes.map((node) => [String(node.name), String(node.title || node.name)])))
-          return {
+          const flow: Workflow = {
             name,
             title: got.title || name,
             steps: nodes.map((node) => String(node.title || node.name)),
             asks: nodes.some((node) => node.kind === 'decision' || node.activity === 'hitl.approval'),
-            inputs: Object.entries(got.inputs ?? {}).map(([input, spec]) => ({ name: input, required: Boolean(spec?.required) }))
+            inputs: Object.entries(got.inputs ?? {}).map(([input, spec]) => ({
+              name: input,
+              required: Boolean(spec?.required),
+              description: spec?.description ? String(spec.description) : null
+            }))
           }
+          flowCache.set(name, {
+            generation,
+            flow,
+            steps: new Map(nodes.map((node) => [String(node.name), String(node.title || node.name)]))
+          })
+          return flow
         } catch {
           return { name, title: name, steps: [], asks: false, inputs: [] }
         }
       })
     )
-    list.sort((a, b) => a.title.localeCompare(b.title, 'ru'))
-    workflows = { at: Date.now(), list }
-    return list
-  }
-
-  /** A waiting item in the person's words: the process by its title, the step by its title. */
-  function describe(item: any, flows: Workflow[]): { title: string; why: string } {
-    const wait = item.wait
-    if (item.kind === 'approval' && wait?.workflow) {
-      const flow = flows.find((candidate) => candidate.name === wait.workflow)
-      return {
-        title: stepTitle(String(wait.workflow), String(wait.node ?? '')) || String(item.title ?? ''),
-        why: `Процесс «${flow?.title ?? wait.workflow}» остановился и ждёт вашего решения.`
-      }
-    }
-    return { title: String(item.title ?? ''), why: String(item.why ?? '') }
+    for (const name of [...flowCache.keys()]) if (!items.some((item) => item.name === name)) flowCache.delete(name)
+    return flows.sort((a, b) => a.title.localeCompare(b.title))
   }
 
   /** A source that fails leaves its part empty instead of taking the whole panel down. */
@@ -102,25 +123,112 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  async function build(fresh: boolean): Promise<Snapshot> {
+  async function readSlow(t: Strings, full: boolean): Promise<NonNullable<typeof slow>> {
+    if (!full && slow && Date.now() - slow.at < SLOW_MS) return slow
+    const [botList, boardList, triggerList] = await Promise.all([
+      part(() => call<{ agents?: any[] }>('agent_list', { limit: 100 }), { agents: [] }),
+      part(() => call<{ boards?: { name: string }[] }>('board_list', { limit: 50 }), { boards: [] }),
+      part(() => call<{ triggers?: any[] }>('trigger_list', { limit: 100 }), { triggers: [] })
+    ])
+    const bots: Bot[] = (botList.agents ?? []).map((bot) => ({
+      name: String(bot.name),
+      title: String(bot.title || bot.name),
+      state: bot.paused
+        ? t.agentPaused
+        : Array.isArray(bot.conditions) && bot.conditions.length
+          ? String(bot.conditions[0])
+          : String(bot.ready) === 'True'
+            ? t.agentReady
+            : ''
+    }))
+    const workflows = await part(() => readWorkflows(new Set(bots.map((bot) => `agent-${bot.name}`))), [])
+    const boards: Board[] = await Promise.all(
+      (boardList.boards ?? []).slice(0, 20).map(async ({ name }) => {
+        try {
+          const board = await call<{ columns?: { name: string; count?: number }[] }>('board_get', { board: name, limit: 1 })
+          const columns = (board.columns ?? []).map((c) => ({ name: String(c.name), count: c.count ?? 0 }))
+          return { name, columns, cards: columns.reduce((sum, c) => sum + c.count, 0) }
+        } catch {
+          return { name, columns: [], cards: 0 }
+        }
+      })
+    )
+    const triggers: Trigger[] = (triggerList.triggers ?? []).map((trigger) => {
+      const w = trigger.watches ?? {}
+      const watches = w.cron
+        ? t.onSchedule(String(w.cron))
+        : w.tracker
+          ? t.boardColumn(String(w.tracker), w.column ? String(w.column) : null)
+          : w.webhook
+            ? t.webhook
+            : String(w.event || trigger.type || t.someEvent)
+      return {
+        name: String(trigger.name),
+        watches,
+        starts: trigger.workflow
+          ? t.startsFlow(String(trigger.workflow))
+          : trigger.agent
+            ? t.startsAgent(String(trigger.agent))
+            : t.startsNothing,
+        broken: trigger.workflowMissing ? t.flowMissing : trigger.agentMissing ? t.agentMissing : null
+      }
+    })
+    slow = { at: Date.now(), workflows, boards, triggers, bots }
+    return slow
+  }
+
+  /** What waits, in the person's words, with what the panel needs to answer it. */
+  function waitingOf(item: any, t: Strings): Waiting {
+    const wait = item.wait ?? null
+    const flow = String(wait?.workflowTitle || wait?.workflow || '')
+    let title = String(item.title ?? '')
+    let why = String(item.why ?? '')
+    let answer: Waiting['answer'] = null
+    if (wait && (item.kind === 'approval' || item.kind === 'hold')) {
+      const step = String(wait.nodeTitle || stepTitle(String(wait.workflow ?? ''), String(wait.node ?? '')))
+      title = String(wait.title || step || title)
+      if (item.kind === 'hold') {
+        why = wait.question ? String(wait.question) : t.holdWhy
+        answer = 'hold'
+      } else {
+        why = wait.answerableBy === 'owner' ? t.ownerWhy(flow) : t.approvalWhy(flow)
+        answer = 'decision'
+      }
+    } else if (wait && item.kind === 'signal') {
+      why = t.signalWhy(String(wait.signal ?? ''))
+    } else if (item.kind === 'agent_blocked' && Array.isArray(item.agent?.conditions) && item.agent.conditions.length) {
+      why = t.blockedWhy(String(item.agent.conditions[0]))
+    }
+    return {
+      key: String(item.key),
+      kind: String(item.kind),
+      title,
+      why,
+      since: time(item.since),
+      answer,
+      executionId: wait?.executionId ? String(wait.executionId) : null,
+      signal: wait?.signal ? String(wait.signal) : null,
+      seq: typeof wait?.seq === 'number' ? wait.seq : null,
+      approveLabel: wait?.approveLabel ? String(wait.approveLabel) : null,
+      rejectLabel: wait?.rejectLabel ? String(wait.rejectLabel) : null
+    }
+  }
+
+  /** `full` reads everything again; `poll` reads what waits and what runs, and the rest when it is due. */
+  type Mode = 'cached' | 'poll' | 'full'
+
+  async function build(full: boolean): Promise<Snapshot> {
+    const lang = await language()
+    const t = strings(lang)
+    const empty = { waiting: [], runs: [], workflows: [], boards: [], triggers: [], bots: [] }
     try {
-      const [attention, runList, flowList, boardList, triggerList, botList] = await Promise.all([
+      await engineBase()
+      const [attention, runList, rest] = await Promise.all([
         call<{ items?: any[] }>('attention'),
         part(() => call<{ executions?: any[] }>('executions_list', { limit: 30 }), { executions: [] }),
-        part(() => readWorkflows(fresh), []),
-        part(() => call<{ boards?: { name: string }[] }>('board_list'), { boards: [] }),
-        part(() => call<{ triggers?: any[] }>('trigger_list'), { triggers: [] }),
-        part(() => call<{ agents?: any[]; items?: any[] }>('agent_list'), { agents: [] })
+        readSlow(t, full)
       ])
-      const waiting: Waiting[] = (attention.items ?? []).map((item) => ({
-        key: String(item.key),
-        kind: String(item.kind),
-        ...describe(item, flowList),
-        since: time(item.since),
-        executionId: item.kind === 'approval' && item.wait?.executionId ? String(item.wait.executionId) : null,
-        approveLabel: item.wait?.approveLabel || null,
-        rejectLabel: item.wait?.rejectLabel || null
-      }))
+      const waiting = (attention.items ?? []).map((item) => waitingOf(item, t))
       const runs: Run[] = (runList.executions ?? [])
         .filter((run) => !internal(String(run.workflow ?? '')))
         .slice(0, 12)
@@ -135,71 +243,46 @@ export default function activate(orca: OrcaWorkerApi): void {
           startedAt: time(run.startedAt),
           error: run.errorMsg ? String(run.errorMsg).slice(0, 300) : null
         }))
-      const boards: Board[] = await Promise.all(
-        (boardList.boards ?? []).slice(0, 12).map(async ({ name }) => {
-          try {
-            const board = await call<{ columns?: { name: string; count?: number }[] }>('board_get', { board: name, limit: 1 })
-            const columns = (board.columns ?? []).map((c) => ({ name: c.name, count: c.count ?? 0 }))
-            return { name, columns, cards: columns.reduce((sum, c) => sum + c.count, 0) }
-          } catch {
-            return { name, columns: [], cards: 0 }
-          }
-        })
-      )
-      const triggers: Trigger[] = (triggerList.triggers ?? []).map((t) => {
-        const w = t.watches ?? {}
-        const watches = w.cron
-          ? `по расписанию ${w.cron}`
-          : w.tracker
-            ? `доска «${w.tracker}»${w.column ? `, колонка «${w.column}»` : ''}`
-            : w.webhook
-              ? 'входящий запрос'
-              : String(w.event || t.type || 'событие')
-        return {
-          name: String(t.name),
-          watches,
-          starts: t.workflow ? `процесс «${t.workflow}»` : t.agent ? `агент «${t.agent}»` : 'ничего',
-          broken: t.workflowMissing ? 'процесс не найден' : t.agentMissing ? 'агент не найден' : null
-        }
-      })
-      const bots: Bot[] = (botList.agents ?? botList.items ?? []).map((bot) => ({
-        name: String(bot.name),
-        title: String(bot.title || bot.displayName || bot.name),
-        state: String(bot.state || bot.status || '')
-      }))
-      return { online: true, error: null, at: Date.now(), waiting, runs, workflows: flowList, boards, triggers, bots }
+      const { workflows, boards, triggers, bots } = rest
+      return { lang, online: true, error: null, at: Date.now(), mcp, waiting, runs, workflows, boards, triggers, bots }
     } catch (error) {
-      return { online: false, error: text(error), at: Date.now(), waiting: [], runs: [], workflows: [], boards: [], triggers: [], bots: [] }
+      return { lang, online: false, error: text(error), at: Date.now(), mcp, ...empty }
     }
   }
 
-  async function refresh(fresh: boolean): Promise<Snapshot> {
-    if (!fresh && last && Date.now() - last.at < FRESH_MS) return last
-    building ??= build(fresh).finally(() => {
-      building = null
-    })
-    const snapshot = await building
-    last = snapshot
-    await publish(snapshot)
-    return snapshot
+  async function refresh(mode: Mode): Promise<Snapshot> {
+    if (mode === 'cached' && last && Date.now() - last.at < FRESH_MS) return last
+    if (mode === 'full') slow = null
+    // Callers that arrive while a read is under way share it, and it is published once.
+    building ??= build(mode === 'full')
+      .then(async (snapshot) => {
+        last = snapshot
+        await publish(snapshot)
+        return snapshot
+      })
+      .finally(() => {
+        building = null
+      })
+    return building
   }
 
   async function publish(snapshot: Snapshot): Promise<void> {
+    const t = strings(snapshot.lang)
     orca.panels.post('piu.changed', snapshot)
     const count = snapshot.waiting.length
     const running = snapshot.runs.filter((run) => run.active).length
     try {
       await orca.host.call('statusBar.update', {
         id: 'piu',
-        text: !snapshot.online ? 'Piu: нет связи' : count ? `Piu: ждёт ${count}` : running ? `Piu: идёт ${running}` : 'Piu',
+        text: !snapshot.online ? t.statusOffline : count ? t.statusWaiting(count) : running ? t.statusRunning(running) : 'Piu',
         tone: !snapshot.online ? 'danger' : count ? 'warning' : running ? 'accent' : 'neutral',
         tooltip: !snapshot.online
-          ? (snapshot.error ?? 'Piu is not reachable')
+          ? (snapshot.error ?? t.tipOffline)
           : count
             ? snapshot.waiting.map((w) => w.title).slice(0, 5).join('\n')
             : running
-              ? `Процессов в работе: ${running}`
-              : 'Piu: ничего не ждёт вашего ответа'
+              ? t.tipRunning(running)
+              : t.tipIdle
       })
     } catch (error) {
       orca.log(`statusBar.update: ${text(error)}`)
@@ -212,7 +295,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (fresh.length && (await setting('notify', true))) {
       try {
         await orca.host.call('notifications.show', {
-          title: fresh.length === 1 ? 'Piu ждёт вашего ответа' : `Piu: ждут ответа ${fresh.length}`,
+          title: fresh.length === 1 ? t.notifyOne : t.notifyMany(fresh.length),
           body: fresh.map((w) => w.title).slice(0, 3).join('\n')
         })
       } catch (error) {
@@ -226,25 +309,39 @@ export default function activate(orca: OrcaWorkerApi): void {
   async function act(change: () => Promise<unknown>): Promise<Done> {
     try {
       await change()
-      void refresh(true)
+      void refresh('full')
       return { ok: true, error: null }
     } catch (error) {
       return { ok: false, error: text(error) }
     }
   }
 
-  // --- the panel ------------------------------------------------------------------------
+  // --- the panel ----------------------------------------------------------------------------
 
-  orca.panels.handle('piu.snapshot', (input) => refresh(Boolean(input?.fresh)))
+  orca.panels.handle('piu.hello', async ({ locale }) => {
+    if (typeof locale === 'string' && locale && (await orca.storage.get(LOCALE)) !== locale) {
+      await orca.storage.set(LOCALE, locale)
+      if (last) void refresh('poll')
+    }
+    return { lang: await language() }
+  })
 
-  orca.panels.handle('piu.respond', ({ executionId, decision, note }) =>
+  orca.panels.handle('piu.snapshot', (input) => refresh(input?.fresh ? 'full' : 'cached'))
+
+  orca.panels.handle('piu.respond', ({ executionId, decision, signal, seq }) =>
     act(async () => {
-      const wait = await call<{ seq?: number }>('hitl_get', { id: executionId })
+      let expectedSeq = seq
+      let named = signal
+      if (typeof expectedSeq !== 'number') {
+        const wait = await call<{ seq?: number; signal?: string }>('hitl_get', { id: executionId, ...(named ? { signal: named } : {}) })
+        expectedSeq = typeof wait?.seq === 'number' ? wait.seq : undefined
+        named ??= wait?.signal
+      }
       await call('hitl_respond', {
         id: executionId,
         decision,
-        ...(note ? { note } : {}),
-        ...(typeof wait?.seq === 'number' ? { expectedSeq: wait.seq } : {})
+        ...(named ? { signal: named } : {}),
+        ...(typeof expectedSeq === 'number' ? { expectedSeq } : {})
       })
     })
   )
@@ -259,13 +356,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { ...done, id }
   })
 
-  orca.panels.handle('piu.cancel', ({ id }) =>
-    act(() => call('execution_cancel', { id, reason: 'Остановлено из Orca' }))
-  )
+  orca.panels.handle('piu.cancel', async ({ id }) => {
+    const t = strings(await language())
+    return act(() => call('execution_cancel', { id, reason: t.cancelledFromOrca }))
+  })
 
-  orca.panels.handle('piu.retry', ({ id, step }) =>
-    act(() => call('execution_rewind', { id, node: step, note: 'Повтор из Orca' }))
-  )
+  orca.panels.handle('piu.retry', async ({ id, step }) => {
+    const t = strings(await language())
+    return act(() => call('execution_rewind', { id, node: step, note: t.retriedFromOrca }))
+  })
 
   orca.panels.handle('piu.board', async ({ board }) => {
     try {
@@ -293,27 +392,56 @@ export default function activate(orca: OrcaWorkerApi): void {
     act(() => call('task_create', { board, title, ...(column ? { column } : {}) }))
   )
 
-  orca.panels.handle('piu.card.move', ({ board, card, column }) =>
-    act(() => call('task_move', { board, task: card, column }))
-  )
+  orca.panels.handle('piu.card.move', ({ board, card, column }) => act(() => call('task_move', { board, task: card, column })))
 
   orca.commands.register('piu.refresh', async () => {
-    const snapshot = await refresh(true)
-    if (!snapshot.online) return `Piu: нет связи. ${snapshot.error ?? ''}`
+    const snapshot = await refresh('full')
+    const t = strings(snapshot.lang)
+    if (!snapshot.online) return t.commandOffline(snapshot.error ?? '')
     const running = snapshot.runs.filter((run) => run.active).length
-    return `Piu: ждёт вас ${snapshot.waiting.length}, процессов в работе ${running}, досок ${snapshot.boards.length}`
+    return t.commandSummary(snapshot.waiting.length, running, snapshot.boards.length)
   })
 
-  // --- Orca agents -> a Piu board (off unless the setting is on) ---------------------------
+  // --- Orca agents -> a Piu board (off unless the setting is on) ----------------------------
 
-  let boardReady: { name: string; ready: Promise<void> } | null = null
-  function ensureBoard(name: string): Promise<void> {
+  type Columns = Record<Role, string>
+  let boardReady: { name: string; ready: Promise<Columns> } | null = null
+
+  /** The board and its three columns, created once; columns a person renamed or that an earlier
+   *  version made in the other language are reused, never duplicated. */
+  function ensureBoard(name: string): Promise<Columns> {
     if (boardReady?.name === name) return boardReady.ready
-    const ready = (async () => {
-      await call('apply', { yaml: `kind: Tracker\nmetadata:\n  name: ${name}\n  namespace: default\ntype: board\n` })
-      await call('column_create', { board: name, column: COLUMN.working })
-      await call('column_create', { board: name, column: COLUMN.waiting, after: COLUMN.working })
-      await call('column_create', { board: name, column: COLUMN.done, after: COLUMN.waiting })
+    const ready = (async (): Promise<Columns> => {
+      const stored = ((await orca.storage.get(COLUMNS)) ?? {}) as Record<string, Columns>
+      const boards = await call<{ boards?: { name: string }[] }>('board_list', { limit: 200 })
+      if (!(boards.boards ?? []).some((board) => board.name === name)) {
+        // createOnly: never overwrite a tracker that exists under this name.
+        await call('apply', { yaml: `kind: Tracker\nmetadata:\n  name: ${name}\n  namespace: default\ntype: board\n`, createOnly: true })
+      }
+      const existing = new Set(
+        ((await call<{ columns?: { name: string }[] }>('board_get', { board: name, limit: 1 })).columns ?? []).map((c) => String(c.name))
+      )
+      const t = strings(await language())
+      const en = strings('en')
+      const ru = strings('ru')
+      const columns = {} as Columns
+      let after: string | null = null
+      for (const [role, key] of [
+        ['working', 'colWorking'],
+        ['waiting', 'colWaiting'],
+        ['done', 'colDone']
+      ] as const) {
+        const known = [stored[name]?.[role], t[key], en[key], ru[key]].find((c) => c && existing.has(c))
+        const column = known ?? t[key]
+        if (!known) {
+          await call('column_create', { board: name, column, ...(after ? { after } : {}) })
+          existing.add(column)
+        }
+        columns[role] = column
+        after = column
+      }
+      await orca.storage.set(COLUMNS, { ...stored, [name]: columns })
+      return columns
     })()
     boardReady = { name, ready }
     ready.catch(() => {
@@ -330,27 +458,29 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (!(await setting('syncAgents', false))) return
         const board = (await setting('board', 'orca')).trim() || 'orca'
         if (!/^[a-z0-9][a-z0-9-]{1,49}$/.test(board)) throw new Error(`"${board}" is not a board name Piu accepts`)
+        const columns = await ensureBoard(board)
+        const t = strings(await language())
         const cards = ((await orca.storage.get(CARDS)) ?? {}) as Record<string, AgentCard>
-        const column = columnOf(event.state)
-        const known = cards[`${board}/${event.key}`]
+        const column = columns[roleOf(event.state)]
+        const id = `${board}/${event.key}`
+        const known = cards[id]
         if (known?.column === column) return
-        await ensureBoard(board)
         if (known) {
           await call('task_move', { board, task: known.task, column })
           if (event.state === 'done' && event.outcome && event.outcome !== 'success') {
-            await call('task_comment', { board, task: known.task, text: `Агент закончил: ${event.outcome}` })
+            await call('task_comment', { board, task: known.task, text: t.agentFinished(event.outcome) })
           }
-          cards[`${board}/${event.key}`] = { ...known, column }
+          cards[id] = { ...known, column }
         } else {
           const made = await call<{ id?: string }>('task_create', {
             board,
             title: event.title,
-            description: `Агент в Orca. Карточку ведёт плагин Piu: она двигается сама, когда агент работает, ждёт человека или закончил.\n\nСеанс: ${event.key}`,
+            description: t.cardDescription(event.key),
             column,
             labels: ['orca']
           })
           if (!made?.id) throw new Error('Piu created the card but returned no id')
-          cards[`${board}/${event.key}`] = { task: made.id, column, title: event.title }
+          cards[id] = { task: made.id, column, title: event.title }
         }
         // Keep the map bounded: the oldest entries go first.
         const keys = Object.keys(cards)
@@ -379,7 +509,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (held) clearTimeout(held.timer)
       untitled.delete(key)
       started.add(key)
-      mirror({ key, title: title || 'Агент Orca', state, outcome })
+      void language().then((lang) => mirror({ key, title: title || strings(lang).untitledAgent, state, outcome }))
       return
     }
     if (held) {
@@ -392,13 +522,35 @@ export default function activate(orca: OrcaWorkerApi): void {
       untitled.delete(key)
       if (!latest) return
       started.add(key)
-      const at = new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })
-      mirror({ key, title: `Агент Orca, ${at}`, state: latest.state, outcome: latest.outcome })
+      void language().then((lang) => {
+        const at = new Date().toLocaleTimeString(lang === 'ru' ? 'ru-RU' : 'en-GB', { hour: '2-digit', minute: '2-digit' })
+        mirror({ key, title: strings(lang).untitledAgentAt(at), state: latest.state, outcome: latest.outcome })
+      })
     }, TITLE_WAIT_MS)
+    ;(timer as { unref?: () => void }).unref?.()
     untitled.set(key, { state, outcome, timer })
   })
 
-  const timer = setInterval(() => void refresh(true), POLL_MS)
-  ;(timer as { unref?: () => void }).unref?.()
-  void refresh(true)
+  // --- start --------------------------------------------------------------------------------
+
+  const port = Number(process.env.PIU_ORCA_MCP_PORT ?? DEFAULT_PORT)
+  void startProxy({ port: Number.isInteger(port) && port >= 0 ? port : DEFAULT_PORT, upstream: engineBase, log: (m) => orca.log(m) }).then(
+    (started) => {
+      proxy = started
+      mcp = { ready: true, port: started.port, shared: started.shared }
+      if (last) void refresh('poll')
+    }
+  )
+
+  poller = setInterval(() => void refresh('poll'), POLL_MS)
+  ;(poller as { unref?: () => void }).unref?.()
+  void refresh('full')
+}
+
+/** Orca awaits it before it stops the worker: free the port for the next one. */
+export async function deactivate(): Promise<void> {
+  if (poller) clearInterval(poller)
+  poller = null
+  await proxy?.close()
+  proxy = null
 }
