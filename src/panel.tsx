@@ -507,7 +507,11 @@ export default function Panel() {
           {problem}
         </Callout>
       )}
-      {said && !problem && <Callout tone="success">{said}</Callout>}
+      {said && !problem && (
+        <Callout tone="success" title={s.done}>
+          {said}
+        </Callout>
+      )}
 
       {!state.online ? (
         <Callout tone="danger" title={s.piuOfflineTitle}>

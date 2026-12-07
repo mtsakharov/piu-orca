@@ -79,6 +79,8 @@ test('approves a decision with the label the process gave it', async () => {
   await panel.press({ role: 'button', text: 'Ship it' })
   assert.deepEqual(asked, [{ name: 'piu.respond', input: { executionId: 'exec-1', decision: 'approved', signal: 'review', seq: 7 } }])
   assert.ok(shows('Approved: the process goes on.'))
+  // Titled in the panel's language, not with Orca's default English title.
+  assert.ok(shows('Done'))
   assert.deepEqual(panel.errors, [])
   assert.deepEqual(panel.refusals, [])
 })

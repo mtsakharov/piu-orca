@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "piu",
   "name": "Piu",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Piu inside Orca: agents Orca launches get the tools of Piu Desktop on this computer, and a panel shows what waits for your decision, the processes that run, your boards and what runs by itself.",
   "author": {
     "name": "Piu",
